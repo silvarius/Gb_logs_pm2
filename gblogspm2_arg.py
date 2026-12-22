@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gblogspm2_arg.py (version interne 0-3)
+gblogspm2_arg.py (version interne 0-4)
 Traitement et mise en forme des fichiers de logs Gunbot generes par pm2.
 Version "serveur" : le script est place directement dans le repertoire
 pm2/logs et travaille sur les fichiers de logs presents sur disque.
@@ -87,15 +87,17 @@ round :
   encore ouvert) et une paire non balisee peut faire attribuer le
   contenu non balise au cycle balise ouvert.
 
-Coherence paire tableau/BEGIN : si le tableau et la balise BEGIN sont en
-desaccord sur la paire, le champ interne "pair" du cycle (routage par
-fichier) ET la paire affichee dans le header sont corriges vers celle du
-BEGIN, jugee plus fiable car explicite (round et timestamp du header
-restent en revanche ceux du tableau d'origine, faute de reconstruction
-fiable possible). Un marqueur
-`[GBLOGS:HEADER_PAIR_OVERRIDE table_pair=... begin_pair=...]` est insere
-au-dessus du header concerne ; le compteur `pair_mismatch` (.stats.json)
-comptabilise l'evenement.
+Appariement tableau/BEGIN : les paires d'une instance s'executent en
+parallele, plusieurs tableaux peuvent donc preceder leurs balises BEGIN.
+Un tableau en attente est garde par paire (d'un fichier au suivant compris)
+et rattache au BEGIN de la meme paire. Un BEGIN sans tableau est date par
+son t_ms et reprend la version, la place et le Round du dernier cycle de sa
+paire (Round #0 a defaut).
+
+Attribution des lignes : les blocs BEGIN/END de paires differentes se
+chevauchent. Une ligne va au bloc ouvert de la paire de son tag court, ou de
+la paire qu'elle nomme ; une ligne sans indication suit la precedente. Une
+ligne hors de tout bloc suit le dernier cycle ferme.
 
 Coherence paire contenu : chaque ligne de contenu portant un tag court
 de moteur (ex. `[maret_engine v0-1-15 [ETH]]`) est comparee a la paire du
@@ -494,9 +496,37 @@ def resolve_content_pair(
     return None, False
 
 
+def meta_without_table(begin_fields: dict, last: dict | None) -> dict:
+    """
+    En-tete d'un cycle dont le tableau manque : date par le t_ms du BEGIN,
+    le reste repris du dernier tableau de la paire (le scan attend un Round
+    qui ne recule pas).
+    """
+    pair, t_ms = begin_fields["pair"], begin_fields["t_ms"]
+    version = last["header"].split(" ", 1)[0] if last else "GB_?"
+    exchange = last["exchange"] if last else begin_fields.get("exchange", "?")
+    round_s = last["round"] if last else "0"
+    timestamp = None
+    header = ""
+    if t_ms is not None:
+        timestamp = datetime.fromtimestamp(t_ms // 1000, timezone.utc).replace(tzinfo=None)
+        header = (f"{version} {pair}@{exchange} Round #{round_s} "
+                  f"{timestamp:%Y/%m/%d %H:%M:%S}")
+    return {
+        "header": header,
+        "timestamp": timestamp,
+        "round": round_s,
+        "exchange": exchange,
+        "pair": pair,
+        "strategy": last["strategy"] if last else None,
+        "raw_key": f"GBLOG_BEGIN:{pair}:{t_ms}",
+    }
+
+
 def parse_cycles(
     text: str, short_pair_map: dict[str, str] | None = None, source_label: str = "",
     keep_body: bool = True, pair_filter: set[str] | None = None,
+    table_state: dict | None = None,
 ) -> tuple[list[dict], dict[str, int], dict[str, str]]:
     """
     Decoupe le texte brut (deja nettoye des codes ANSI) en liste de cycles.
@@ -534,12 +564,13 @@ def parse_cycles(
     a reutiliser/enrichir d'un fichier a l'autre de la meme instance
     (voir collect_instance_cycles). Un nouveau dict est cree si omis.
 
+    table_state : tableaux en attente de leur BEGIN ("pending") et dernier
+    tableau rattache ("last"), par paire balisee ; a reutiliser d'un fichier
+    a l'autre. Un nouveau dict est cree si omis. Les paires sans balise
+    BEGIN dans `text` restent en mode herite.
+
     Retourne (cycles, stats, short_pair_map) ou stats comptabilise :
       tag_mode, legacy_mode      : nombre de cycles produits dans chaque mode
-      pair_mismatch              : tableau et BEGIN en desaccord sur la paire
-                                    (le cycle porte alors un marqueur
-                                    GBLOGS:HEADER_PAIR_OVERRIDE au-dessus de
-                                    son header)
       content_pair_mismatch      : ligne de contenu en desaccord avec la
                                     paire du cycle auquel elle est rattachee
       pending_meta_overwritten   : tableau ecrase sans jamais avoir ete
@@ -552,10 +583,21 @@ def parse_cycles(
     cycles: list[dict] = []
     stats = {
         "tag_mode": 0, "legacy_mode": 0,
-        "pair_mismatch": 0, "content_pair_mismatch": 0,
+        "content_pair_mismatch": 0,
         "pending_meta_overwritten": 0,
         "orphan_end": 0, "unclosed_begin": 0,
     }
+    if table_state is None:
+        table_state = {"pending": {}, "last": {}}
+    pending_tables: dict[str, dict] = table_state["pending"]
+    last_tables: dict[str, dict] = table_state["last"]
+    tagged_pairs: set[str] = set()
+    for line in lines:
+        if "[GBLOG:BEGIN" in line:
+            fields = parse_gblog_line(line.strip(), "BEGIN")
+            if fields is not None:
+                tagged_pairs.add(fields["pair"])
+
     if short_pair_map is None:
         short_pair_map = {}
 
@@ -570,7 +612,8 @@ def parse_cycles(
     legacy_meta: dict | None = None        # round herite en cours (sans balises)
     legacy_body: list[str] = []
     open_tag_cycles: list[dict] = []       # pile des cycles balises actuellement ouverts
-    begin_counter = 0                      # discriminant pour raw_key de secours
+    last_owner: dict | None = None         # cycle balise de la ligne precedente
+    last_closed_body: list[str] | None = None  # corps du dernier cycle ferme
 
     i = 0
     while i < n:
@@ -592,6 +635,11 @@ def parse_cycles(
                 stats["pending_meta_overwritten"] += 1
 
             pending_meta = extract_cycle_metadata(lines[i + 3].rstrip("\r")) if i + 3 < n else None
+            if pending_meta is not None and pending_meta["pair"] in tagged_pairs:
+                if pending_meta["pair"] in pending_tables:
+                    stats["pending_meta_overwritten"] += 1
+                pending_tables[pending_meta["pair"]] = pending_meta
+                pending_meta = None
             in_table = True
             i += 1
             continue
@@ -608,45 +656,13 @@ def parse_cycles(
         if begin_fields is not None:
             pair = begin_fields["pair"]
             t_ms = begin_fields["t_ms"]
-            meta = pending_meta
-            pending_meta = None
-            if meta is not None and meta["pair"] != pair:
-                stats["pair_mismatch"] += 1
-                table_pair = meta["pair"]
-                # La balise BEGIN, explicite, prevaut pour le champ interne
-                # "pair" (routage par fichier). Le texte de "header" est
-                # corrige de la meme facon (paire affichee = celle du
-                # BEGIN), mais round et timestamp restent tels quels : ils
-                # proviennent du tableau d'origine et il n'y a pas de moyen
-                # fiable de les reconstituer cote gbLogs. Un marqueur est
-                # pose juste au-dessus du header a l'affichage pour signaler
-                # que ce round et ce timestamp restent potentiellement
-                # herites du mauvais tableau, malgre la paire desormais
-                # correcte.
-                corrected_header = meta["header"].replace(
-                    f"{table_pair}@{meta['exchange']}", f"{pair}@{meta['exchange']}", 1
-                )
-                meta = {
-                    **meta,
-                    "pair": pair,
-                    "header": corrected_header,
-                    "header_pair_override": {"table_pair": table_pair, "begin_pair": pair},
-                }
-            if meta is None:
-                # Tableau absent/malforme : on retombe sur t_ms comme
-                # timestamp approximatif, a defaut de mieux.
-                approx_ts = datetime.fromtimestamp(t_ms / 1000) if t_ms is not None else None
-                begin_counter += 1
-                # Discriminant fichier+position : garantit l'unicite meme si
-                # t_ms est absent, pour eviter une deduplication accidentelle
-                # entre deux BEGIN distincts (voir doc de demande, section 3.3).
-                meta = {
-                    "header": f"pair={pair} (metadonnees tableau indisponibles)",
-                    "timestamp": approx_ts,
-                    "round": None, "exchange": None, "pair": pair, "strategy": None,
-                    "raw_key": f"GBLOG_BEGIN:{pair}:{t_ms}:{source_label}:{begin_counter}",
-                }
-            open_tag_cycles.append({"meta": meta, "pair": pair, "t_begin": t_ms, "body": []})
+            meta = pending_tables.pop(pair, None)
+            if meta is not None:
+                last_tables[pair] = meta
+            else:
+                meta = meta_without_table(begin_fields, last_tables.get(pair))
+            last_owner = {"meta": meta, "pair": pair, "t_begin": t_ms, "body": []}
+            open_tag_cycles.append(last_owner)
             i += 1
             continue
 
@@ -664,9 +680,14 @@ def parse_cycles(
                 i += 1
                 continue
             oc = open_tag_cycles.pop(match_idx)
+            if oc is last_owner:
+                last_owner = None
+            last_closed_body = None
             duration_ms = (t_ms - oc["t_begin"]) if (t_ms is not None and oc["t_begin"] is not None) else None
             if oc["meta"].get("timestamp") is not None and _keep_pair(oc["pair"]):
                 cycles.append({**oc["meta"], "body": oc["body"], "duration_ms": duration_ms})
+                if keep_body:
+                    last_closed_body = oc["body"]
                 stats["tag_mode"] += 1
             i += 1
             continue
@@ -678,6 +699,10 @@ def parse_cycles(
             # verification de coherence avec le cycle cible (balise ou
             # herite), quel que soit le mode d'attribution retenu ensuite.
             m_tag = CONTENT_ENGINE_TAG_RE.match(stripped)
+            owner = None
+            if open_tag_cycles and not m_tag and stripped.startswith("["):
+                owner = next((c for c in reversed(open_tag_cycles)
+                              if c["pair"] in stripped), None)
             if m_tag:
                 short = m_tag.group("short")
                 m_full = CONTENT_FULL_PAIR_RE.search(stripped)
@@ -686,7 +711,12 @@ def parse_cycles(
 
                 target_pair = None
                 if open_tag_cycles:
-                    target_pair = open_tag_cycles[-1]["pair"]
+                    wanted, _ = resolve_content_pair(
+                        short, short_pair_map, open_tag_cycles[-1]["pair"]
+                    )
+                    owner = next((c for c in reversed(open_tag_cycles)
+                                  if c["pair"] == wanted), None)
+                    target_pair = (owner or open_tag_cycles[-1])["pair"]
                 elif legacy_meta is not None:
                     target_pair = legacy_meta.get("pair")
                 elif pending_meta is not None:
@@ -703,14 +733,12 @@ def parse_cycles(
                         content_line = marker + "\n" + content_line
 
             if open_tag_cycles:
-                # Attribuee au cycle balise le plus recemment ouvert
-                # (celui dont l'execution est la plus probable en cours).
-                # Le corps n'est reellement stocke que si ce cycle fait
-                # partie des paires retenues (cf. _should_store_body) :
-                # evite d'accumuler en memoire le contenu des paires qui
-                # seront de toute facon ecartees.
-                if _should_store_body(open_tag_cycles[-1]["pair"]):
-                    open_tag_cycles[-1]["body"].append(content_line)
+                if owner is None:
+                    owner = last_owner or open_tag_cycles[-1]
+                last_owner = owner
+                # Le corps n'est stocke que pour les paires retenues.
+                if _should_store_body(owner["pair"]):
+                    owner["body"].append(content_line)
             elif pending_meta is not None:
                 # Premiere ligne de contenu apres un tableau non suivi
                 # d'un BEGIN -> repli mode herite pour ce round.
@@ -720,6 +748,8 @@ def parse_cycles(
             elif legacy_meta is not None:
                 if _should_store_body(legacy_meta["pair"]):
                     legacy_body.append(content_line)
+            elif last_closed_body is not None:
+                last_closed_body.append(content_line)
             # sinon : ligne orpheline (avant le premier tableau, ou entre
             # un END et le tableau suivant) -> ignoree, cf. docstring.
         i += 1
@@ -757,17 +787,18 @@ def collect_instance_cycles(
     all_cycles: list[dict] = []
     total_stats = {
         "tag_mode": 0, "legacy_mode": 0,
-        "pair_mismatch": 0, "content_pair_mismatch": 0,
+        "content_pair_mismatch": 0,
         "pending_meta_overwritten": 0,
         "orphan_end": 0, "unclosed_begin": 0,
     }
     short_pair_map: dict[str, str] = {}
+    table_state: dict = {"pending": {}, "last": {}}
     for filepath in filepaths:
         text = read_file_text(filepath)
         text = strip_ansi(text)
         cycles, stats, short_pair_map = parse_cycles(
             text, short_pair_map=short_pair_map, source_label=os.path.basename(filepath),
-            keep_body=keep_body, pair_filter=pair_filter,
+            keep_body=keep_body, pair_filter=pair_filter, table_state=table_state,
         )
         all_cycles.extend(cycles)
         for k in total_stats:
@@ -879,16 +910,7 @@ def format_output(cycles: list[dict], tf_minutes: int, stats_header: str = "") -
         if cycle.get("duration_ms") is not None:
             header += f"  [duree: {cycle['duration_ms']} ms]"
 
-        override = cycle.get("header_pair_override")
-        header_block = header
-        if override is not None:
-            marker = (
-                f"[GBLOGS:HEADER_PAIR_OVERRIDE table_pair={override['table_pair']} "
-                f"begin_pair={override['begin_pair']}]"
-            )
-            header_block = marker + "\n" + header
-
-        block = sep + "\n" + header_block + "\n" + sep + "\n" + "\n".join(body)
+        block = sep + "\n" + header + "\n" + sep + "\n" + "\n".join(body)
         parts.append(block)
 
     return stats_header + "\n\n".join(parts) + "\n"
@@ -1123,11 +1145,10 @@ def process(snapshot_dir: str) -> None:
             print(f"    {len(meta_cycles)} cycle(s) detecte(s) "
                   f"({stats['tag_mode']} en mode balise, {stats['legacy_mode']} en mode herite).")
             if any(stats[k] for k in (
-                "pair_mismatch", "content_pair_mismatch", "pending_meta_overwritten",
+                "content_pair_mismatch", "pending_meta_overwritten",
                 "orphan_end", "unclosed_begin",
             )):
-                print(f"    ! Anomalies : {stats['pair_mismatch']} desaccord(s) tableau/BEGIN sur la paire, "
-                      f"{stats['content_pair_mismatch']} desaccord(s) contenu/cycle sur la paire, "
+                print(f"    ! Anomalies : {stats['content_pair_mismatch']} desaccord(s) contenu/cycle sur la paire, "
                       f"{stats['pending_meta_overwritten']} tableau(x) perdu(s) sans rattachement, "
                       f"{stats['orphan_end']} END orphelin(s), "
                       f"{stats['unclosed_begin']} BEGIN jamais referme(s) (rejetes).")

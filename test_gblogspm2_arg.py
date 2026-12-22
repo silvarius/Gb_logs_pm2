@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Tests de gblogspm2_arg.py : rotation pm2 pendant le traitement.
+"""Tests de gblogspm2_arg.py : rotation pm2 pendant le traitement et
+entrelacement des paires.
 
 Lancement : python3 -m unittest test_gblogspm2_arg
 """
@@ -8,6 +9,7 @@ Lancement : python3 -m unittest test_gblogspm2_arg
 import contextlib
 import io
 import os
+import re
 import tempfile
 import unittest
 import zipfile
@@ -96,6 +98,101 @@ class RotationPendantTraitement(unittest.TestCase):
         self.assert_cycles_presents(output)
         for pair in PAIRS:
             self.assertEqual(output.count(f"corps {pair} 2026/12/22 05:00:00"), 1)
+
+
+# Format d'en-tete attendu par le scan gunmaster (scan_sources.HEADER_RE).
+HEADER_RE = re.compile(
+    r"^GB_\S+ (?P<pair>\S+)@(?P<exchange>\S+) Round #(?P<round>\d+) "
+    r"(?P<ts>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})"
+)
+
+
+def table(pair, round_, ts):
+    return ["┌──────┐",
+            "│ │ Version │ Round │ Exchange │ Pair │ Strategy │ Timestamp │",
+            "├──────┤",
+            f"│ │ GB 31.6.4 │ {round_} │ hyperliquid │ {pair} │ custom/custom │ {ts} │",
+            "└──────┘"]
+
+
+def tag(kind, pair, t_ms):
+    return f"[GBLOG:{kind} schema=1 pair={pair} exchange=hyperliquid t_ms={t_ms}]"
+
+
+def log(short, text):
+    return f"[fvg v0-16-0 [{short}]] {text}"
+
+
+T0 = 1797897600000  # 2026-12-22 00:00:00 UTC
+
+
+class Entrelacement(unittest.TestCase):
+
+    def parse(self, *files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = []
+        for i, lines in enumerate(files):
+            paths.append(os.path.join(tmp.name, f"{i}.log"))
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        cycles, _stats = gb.collect_instance_cycles(paths)
+        for c in cycles:
+            self.assertRegex(c["header"], HEADER_RE)
+        return cycles
+
+    def test_tableaux_groupes_et_blocs_qui_se_chevauchent(self):
+        cycles = self.parse([
+            *table("USDC-BTC", 7, "2026/12/22 00:00:00"),
+            "[WS_DEBUG] avant le second tableau",
+            *table("USDC-SOL", 8, "2026/12/22 00:00:01"),
+            tag("BEGIN", "USDC-BTC", T0),
+            log("BTC", "a"),
+            tag("BEGIN", "USDC-SOL", T0 + 1000),
+            log("SOL", "b"),
+            log("BTC", "c"),
+            "  Position: BTC",
+            log("SOL", "d"),
+            '[fvg] OrderManager DIAG (USDC-BTC) = {"pair":"USDC-BTC"}',
+            tag("END", "USDC-SOL", T0 + 1001),
+            tag("END", "USDC-BTC", T0 + 2),
+            "reached end of user code",
+        ])
+        self.assertEqual([(c["pair"], c["round"]) for c in cycles],
+                         [("USDC-BTC", "7"), ("USDC-SOL", "8")])
+        btc, sol = (c["body"] for c in cycles)
+        self.assertEqual(btc[:4], [log("BTC", "a"), log("BTC", "c"), "  Position: BTC",
+                                   '[fvg] OrderManager DIAG (USDC-BTC) = {"pair":"USDC-BTC"}'])
+        self.assertEqual(sol, [log("SOL", "b"), log("SOL", "d")])
+        self.assertIn("reached end of user code", btc + sol)
+
+    def test_balise_sans_tableau_datee_et_numerotee(self):
+        cycles = self.parse([
+            *table("USDC-BTC", 7, "2026/12/22 00:00:00"),
+            tag("BEGIN", "USDC-BTC", T0),
+            tag("END", "USDC-BTC", T0 + 1),
+            tag("BEGIN", "USDC-BTC", T0 + 5000),
+            tag("END", "USDC-BTC", T0 + 5001),
+        ])
+        self.assertEqual([HEADER_RE.match(c["header"])["ts"] for c in cycles],
+                         ["2026/12/22 00:00:00", "2026/12/22 00:00:05"])
+        self.assertEqual(cycles[1]["round"], "7")
+
+    def test_tableau_et_balise_de_part_et_d_autre_d_une_rotation(self):
+        first = [*table("USDC-BTC", 6, "2026/12/22 00:00:00"),
+                 tag("BEGIN", "USDC-BTC", T0), tag("END", "USDC-BTC", T0 + 1),
+                 *table("USDC-BTC", 7, "2026/12/22 00:00:05")]
+        second = [tag("BEGIN", "USDC-BTC", T0 + 5000), tag("END", "USDC-BTC", T0 + 5001)]
+        cycles = self.parse(first, second)
+        self.assertEqual([c["round"] for c in cycles], ["6", "7"])
+
+    def test_logs_sans_balises_inchanges(self):
+        cycles = self.parse([
+            *table("USDC-BTC", 1, "2026/12/22 00:00:00"), "un",
+            *table("USDC-SOL", 2, "2026/12/22 00:00:01"), "deux",
+        ])
+        self.assertEqual([(c["pair"], c["body"]) for c in cycles],
+                         [("USDC-BTC", ["un"]), ("USDC-SOL", ["deux"])])
 
 
 if __name__ == "__main__":

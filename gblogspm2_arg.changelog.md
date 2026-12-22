@@ -8,6 +8,24 @@ l'identique avec `gblogspm2_ihm.py`), voir `gblogspm2_ihm.changelog.md`.
 
 ## gblogspm2_arg
 
+### [0-4] — 2026-12-22 — paires entrelacées : cycles datés, lignes à la bonne paire
+
+Constat (contrôle du 2026-12-22 sur `gbp2`) : des cycles sortaient sans
+en-tête daté, ignorés par `scan` (faux trous), et des lignes du moteur
+étaient rangées dans le cycle d'une autre paire. Cause : un seul tableau en
+attente et attribution au dernier bloc `BEGIN` ouvert, alors que les paires
+écrivent en parallèle.
+
+Correctif :
+- un tableau en attente par paire, conservé d'un fichier au suivant ;
+- un `BEGIN` sans tableau est daté par son `t_ms` (en-tête au format normal) ;
+- une ligne va au bloc de la paire de son tag ou qu'elle nomme ; une ligne
+  hors bloc suit le dernier cycle fermé ;
+- suppression du compteur `pair_mismatch` et du marqueur
+  `HEADER_PAIR_OVERRIDE`.
+
+Le parsing diffère désormais de `gblogspm2_ihm.py`, inchangé.
+
 ### [0-3] — 2026-12-22 — fichier courant figé par copie avant traitement
 
 Constat (scan du 2026-12-22) : `gbp2` USDC-SOL et USDC-XRP signalés sans
