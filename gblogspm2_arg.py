@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gblogspm2_arg.py (version interne 0-2)
+gblogspm2_arg.py (version interne 0-3)
 Traitement et mise en forme des fichiers de logs Gunbot generes par pm2.
 Version "serveur" : le script est place directement dans le repertoire
 pm2/logs et travaille sur les fichiers de logs presents sur disque.
@@ -141,7 +141,9 @@ import gzip
 import os
 import platform
 import re
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
@@ -315,6 +317,41 @@ def scan_out_files(directory: str) -> dict[str, list[tuple[datetime, str]]]:
     for instance in groups:
         groups[instance].sort(key=lambda t: t[0])
 
+    return groups
+
+
+def snapshot_current_files(directory: str, snapshot_dir: str) -> dict[str, str]:
+    """
+    Copie chaque fichier courant <instance>-out.log dans snapshot_dir et
+    retourne { instance: chemin_de_la_copie }. pm2-logrotate copie ce fichier
+    vers une archive puis le vide sur place, a tout moment : le traitement,
+    qui le relit pour chaque paire, ne doit lire qu'une copie figee.
+    """
+    snapshots: dict[str, str] = {}
+    for fname in os.listdir(directory):
+        m = PM2_CURRENT_FILENAME_RE.match(fname)
+        fpath = os.path.join(directory, fname)
+        if m and os.path.isfile(fpath):
+            snapshots[m.group("instance")] = shutil.copyfile(
+                fpath, os.path.join(snapshot_dir, fname)
+            )
+    return snapshots
+
+
+def scan_frozen_out_files(
+    directory: str, snapshot_dir: str
+) -> dict[str, list[tuple[datetime, str]]]:
+    """
+    Comme scan_out_files, le fichier courant de chaque instance etant remplace
+    par sa copie. La copie precede la liste des archives : une rotation
+    survenue entre les deux est couverte par l'archive (doublons elimines par
+    collect_instance_cycles).
+    """
+    snapshots = snapshot_current_files(directory, snapshot_dir)
+    groups = scan_out_files(directory)
+    for instance, snapshot in snapshots.items():
+        archives = [t for t in groups.get(instance, []) if t[0] != datetime.max]
+        groups[instance] = archives + [(datetime.max, snapshot)]
     return groups
 
 
@@ -998,6 +1035,12 @@ def resolve_period(args: argparse.Namespace) -> tuple[bool, datetime, datetime]:
 # ─────────────────────────────────────────────
 
 def main() -> None:
+    # La copie des fichiers courants est supprimee en sortie, erreur comprise.
+    with tempfile.TemporaryDirectory(prefix="gblogspm2_") as snapshot_dir:
+        process(snapshot_dir)
+
+
+def process(snapshot_dir: str) -> None:
     args = parse_args()
     script_dir = args.dir if args.dir else os.path.dirname(os.path.abspath(__file__))
 
@@ -1013,7 +1056,7 @@ def main() -> None:
     filter_mode = args.filter == "first-per-candle"
 
     # 1. Scanner le repertoire pour trouver les fichiers -out par instance
-    groups = scan_out_files(script_dir)
+    groups = scan_frozen_out_files(script_dir, snapshot_dir)
     if not groups:
         print("\nX Aucun fichier '<instance>-out__...log' trouve dans le repertoire.")
         sys.exit(1)

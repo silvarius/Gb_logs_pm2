@@ -8,6 +8,18 @@ l'identique avec `gblogspm2_ihm.py`), voir `gblogspm2_ihm.changelog.md`.
 
 ## gblogspm2_arg
 
+### [0-3] — 2026-12-22 — fichier courant figé par copie avant traitement
+
+Constat (scan du 2026-12-22) : `gbp2` USDC-SOL et USDC-XRP signalés sans
+cycle depuis 04:53 alors que les cycles existaient. Cause : le fichier
+courant était relu une fois par paire ; une rotation de `pm2-logrotate`
+(copie puis vidage sur place) en cours de traitement retirait les cycles aux
+paires restant à traiter.
+
+Correctif : chaque `<instance>-out.log` est copié dans un dossier temporaire
+avant la liste des archives, et seule la copie est lue. Test :
+`test_gblogspm2_arg.py`.
+
 ### [0-2] — prise en compte du fichier de log courant ; sélection par bornes réelles
 
 Constat (scan de test du 2026-09-28) : `scan` signalait 95 min (gbt1) et
