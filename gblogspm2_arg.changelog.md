@@ -8,6 +8,20 @@ l'identique avec `gblogspm2_ihm.py`), voir `gblogspm2_ihm.changelog.md`.
 
 ## gblogspm2_arg
 
+### [0-5] — 2026-12-23 — archives figées : suppression par la rétention pendant le traitement
+
+Constat (scan du 2026-12-23 06:00 sur `gbp`, en échec) : `FileNotFoundError`
+sur la plus ancienne archive de `gbp2`. pm2-logrotate garde 30 archives ; la
+rotation de 06:01 l'a supprimée après que le script l'avait listée. La 0-3 ne
+figeait que le fichier courant.
+
+Correctif :
+- chaque archive est figée par un lien physique (copie à défaut) dans un
+  dossier temporaire `.gblogspm2_*` du dossier des logs, supprimé en sortie ;
+- une archive supprimée avant d'être figée est écartée avec un avertissement.
+
+Tests : 3 cas de suppression pendant le traitement (en échec avant correctif).
+
 ### [0-4] — 2026-12-22 — paires entrelacées : cycles datés, lignes à la bonne paire
 
 Constat (contrôle du 2026-12-22 sur `gbp2`) : des cycles sortaient sans

@@ -195,5 +195,62 @@ class Entrelacement(unittest.TestCase):
                          [("USDC-BTC", ["un"]), ("USDC-SOL", ["deux"])])
 
 
+class RetentionPendantTraitement(unittest.TestCase):
+    """La retention de pm2-logrotate supprime la plus ancienne archive
+    pendant le traitement."""
+
+    ARCHIVE = "gbp2-out__2026-12-21_19-02-39.log"
+
+    setUp = RotationPendantTraitement.setUp
+    run_script = RotationPendantTraitement.run_script
+
+    def add_archive(self):
+        path = os.path.join(self.log_dir, self.ARCHIVE)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(cycle(p, "2026/12/21 19:00:00") for p in PAIRS))
+        return path
+
+    def run_with_removal(self, name):
+        """Supprime l'archive juste avant le premier appel de gb.<name>."""
+        path = self.add_archive()
+        original = getattr(gb, name)
+
+        def removing(*args, **kwargs):
+            if os.path.exists(path):
+                os.remove(path)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(gb, name, removing):
+            return self.run_script()
+
+    def assert_nothing_left(self):
+        self.assertEqual(
+            [n for n in os.listdir(self.log_dir)
+             if os.path.isdir(os.path.join(self.log_dir, n))], [])
+
+    def test_suppression_avant_lecture_des_bornes(self):
+        output = self.run_with_removal("select_files_by_bounds")
+        self.assertIn("corps USDC-SOL 2026/12/21 19:00:00", output)
+        self.assert_nothing_left()
+
+    def test_suppression_entre_deux_paires(self):
+        output = self.run_with_removal("build_stats_header")
+        self.assertIn("corps USDC-SOL 2026/12/21 19:00:00", output)
+
+    def test_suppression_entre_liste_et_gel(self):
+        path = self.add_archive()
+        original = gb.scan_out_files
+
+        def listing(directory):
+            groups = original(directory)
+            os.remove(path)
+            return groups
+
+        with mock.patch.object(gb, "scan_out_files", listing):
+            output = self.run_script()
+        self.assertIn("corps USDC-SOL 2026/12/22 05:00:00", output)
+        self.assert_nothing_left()
+
+
 if __name__ == "__main__":
     unittest.main()

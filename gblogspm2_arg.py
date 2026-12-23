@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gblogspm2_arg.py (version interne 0-4)
+gblogspm2_arg.py (version interne 0-5)
 Traitement et mise en forme des fichiers de logs Gunbot generes par pm2.
 Version "serveur" : le script est place directement dans le repertoire
 pm2/logs et travaille sur les fichiers de logs presents sur disque.
@@ -340,21 +340,47 @@ def snapshot_current_files(directory: str, snapshot_dir: str) -> dict[str, str]:
     return snapshots
 
 
+def freeze_file(path: str, snapshot_dir: str) -> str:
+    """Lien physique de path dans snapshot_dir (copie si le systeme de
+    fichiers ne le permet pas) : le contenu reste lisible meme si
+    pm2-logrotate supprime l'original."""
+    frozen = os.path.join(snapshot_dir, os.path.basename(path))
+    try:
+        os.link(path, frozen)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        shutil.copyfile(path, frozen)
+    return frozen
+
+
 def scan_frozen_out_files(
     directory: str, snapshot_dir: str
 ) -> dict[str, list[tuple[datetime, str]]]:
     """
-    Comme scan_out_files, le fichier courant de chaque instance etant remplace
-    par sa copie. La copie precede la liste des archives : une rotation
-    survenue entre les deux est couverte par l'archive (doublons elimines par
-    collect_instance_cycles).
+    Comme scan_out_files, chaque fichier etant fige dans snapshot_dir :
+    copie du fichier courant, lien physique des archives. La copie precede
+    la liste des archives : une rotation survenue entre les deux est
+    couverte par l'archive (doublons elimines par collect_instance_cycles).
+    La retention de pm2-logrotate peut supprimer une archive a tout moment ;
+    celle qui disparait avant d'etre figee est ecartee avec un avertissement.
     """
     snapshots = snapshot_current_files(directory, snapshot_dir)
     groups = scan_out_files(directory)
-    for instance, snapshot in snapshots.items():
-        archives = [t for t in groups.get(instance, []) if t[0] != datetime.max]
-        groups[instance] = archives + [(datetime.max, snapshot)]
-    return groups
+    for instance, files in groups.items():
+        frozen = []
+        for ts, fpath in files:
+            if ts == datetime.max:
+                continue
+            try:
+                frozen.append((ts, freeze_file(fpath, snapshot_dir)))
+            except FileNotFoundError:
+                print(f"  ! Archive supprimee avant lecture, ecartee : "
+                      f"{os.path.basename(fpath)}")
+        if instance in snapshots:
+            frozen.append((datetime.max, snapshots[instance]))
+        groups[instance] = frozen
+    return {instance: files for instance, files in groups.items() if files}
 
 
 def file_time_bounds(filepath: str) -> tuple[datetime, datetime] | None:
@@ -1057,14 +1083,15 @@ def resolve_period(args: argparse.Namespace) -> tuple[bool, datetime, datetime]:
 # ─────────────────────────────────────────────
 
 def main() -> None:
-    # La copie des fichiers courants est supprimee en sortie, erreur comprise.
-    with tempfile.TemporaryDirectory(prefix="gblogspm2_") as snapshot_dir:
-        process(snapshot_dir)
-
-
-def process(snapshot_dir: str) -> None:
     args = parse_args()
     script_dir = args.dir if args.dir else os.path.dirname(os.path.abspath(__file__))
+    # Dossier des fichiers figes, sur le meme systeme de fichiers que les logs
+    # (liens physiques) ; supprime en sortie, erreur comprise.
+    with tempfile.TemporaryDirectory(prefix=".gblogspm2_", dir=script_dir) as snapshot_dir:
+        process(args, script_dir, snapshot_dir)
+
+
+def process(args, script_dir: str, snapshot_dir: str) -> None:
 
     print("=" * 60)
     print("  Gunbot Log Processor (pm2 / serveur / arguments)")
